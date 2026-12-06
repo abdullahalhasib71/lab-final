@@ -1,0 +1,140 @@
+// ============================================================
+// MEMBER 2  -  F3: Quiz & question management (teacher)
+//              F4: Publish / unpublish (+ students see published only)
+// ============================================================
+const express = require('express');
+const db = require('../db');
+const { requireRole } = require('../middleware/auth');
+
+const router = express.Router();
+const teacher = requireRole('teacher');
+const student = requireRole('student');
+
+// ---------- helpers ----------
+const attemptCount = quizId => db.prepare('SELECT COUNT(*) c FROM attempts WHERE quiz_id=?').get(quizId).c;
+const questionCount = quizId => db.prepare('SELECT COUNT(*) c FROM questions WHERE quiz_id=?').get(quizId).c;
+
+// Only the owner teacher may touch a quiz
+function ownQuiz(req, res, next) {
+  const quiz = db.prepare('SELECT * FROM quizzes WHERE id=?').get(req.params.id);
+  if (!quiz) return res.status(404).json({ error: 'Quiz not found' });
+  if (quiz.teacher_id !== req.user.id) return res.status(403).json({ error: 'You can only modify your own quizzes' });
+  req.quiz = quiz;
+  next();
+}
+// Same for a question (looked up through its quiz)
+function ownQuestion(req, res, next) {
+  const q = db.prepare(`SELECT q.*, z.teacher_id, z.published FROM questions q
+                        JOIN quizzes z ON z.id = q.quiz_id WHERE q.id=?`).get(req.params.qid);
+  if (!q) return res.status(404).json({ error: 'Question not found' });
+  if (q.teacher_id !== req.user.id) return res.status(403).json({ error: 'You can only modify your own quizzes' });
+  req.question = q;
+  req.quiz = { id: q.quiz_id, published: q.published };
+  next();
+}
+// F4: editing questions of a published quiz that already has attempts is blocked
+function notLockedByAttempts(req, res, next) {
+  if (req.quiz.published && attemptCount(req.quiz.id) > 0)
+    return res.status(409).json({ error: 'Quiz is published and already has attempts; questions cannot be changed' });
+  next();
+}
+function validateQuiz({ title, time_limit_minutes }) {
+  if (!title || !title.trim()) return 'Title is required';
+  const t = Number(time_limit_minutes);
+  if (!Number.isInteger(t) || t < 10 || t > 20) return 'Time limit must be a whole number from 10 to 20 minutes';
+  return null;
+}
+function validateQuestion({ text, options, correct_option }) {
+  if (!text || !text.trim()) return 'Question text is required';
+  if (!Array.isArray(options) || options.length !== 4 || options.some(o => !String(o).trim()))
+    return 'Exactly 4 non-empty options are required';
+  if (![1, 2, 3, 4].includes(Number(correct_option))) return 'correct_option must be 1, 2, 3 or 4 (exactly one correct answer)';
+  return null;
+}
+
+// ================= F3: quiz management =================
+router.post('/teacher/quizzes', teacher, (req, res) => {
+  const err = validateQuiz(req.body || {});
+  if (err) return res.status(400).json({ error: err });
+  const id = db.prepare('INSERT INTO quizzes (title,time_limit_minutes,published,teacher_id) VALUES (?,?,0,?)')
+    .run(req.body.title.trim(), Number(req.body.time_limit_minutes), req.user.id).lastInsertRowid;
+  res.status(201).json(db.prepare('SELECT * FROM quizzes WHERE id=?').get(id));
+});
+
+router.get('/teacher/quizzes', teacher, (req, res) => {
+  res.json(db.prepare(`SELECT z.*, (SELECT COUNT(*) FROM questions WHERE quiz_id=z.id) AS question_count,
+                              (SELECT COUNT(*) FROM attempts  WHERE quiz_id=z.id) AS attempt_count
+                       FROM quizzes z WHERE teacher_id=? ORDER BY id DESC`).all(req.user.id));
+});
+
+router.get('/teacher/quizzes/:id', teacher, ownQuiz, (req, res) => {
+  const questions = db.prepare('SELECT * FROM questions WHERE quiz_id=? ORDER BY id').all(req.quiz.id)
+    .map(q => ({ id: q.id, text: q.text, options: [q.option1, q.option2, q.option3, q.option4], correct_option: q.correct_option }));
+  res.json({ ...req.quiz, questions });
+});
+
+router.put('/teacher/quizzes/:id', teacher, ownQuiz, (req, res) => {
+  const merged = { title: req.body.title ?? req.quiz.title, time_limit_minutes: req.body.time_limit_minutes ?? req.quiz.time_limit_minutes };
+  const err = validateQuiz(merged);
+  if (err) return res.status(400).json({ error: err });
+  db.prepare('UPDATE quizzes SET title=?, time_limit_minutes=? WHERE id=?')
+    .run(merged.title.trim(), Number(merged.time_limit_minutes), req.quiz.id);
+  res.json(db.prepare('SELECT * FROM quizzes WHERE id=?').get(req.quiz.id));
+});
+
+router.delete('/teacher/quizzes/:id', teacher, ownQuiz, (req, res) => {
+  db.prepare('DELETE FROM quizzes WHERE id=?').run(req.quiz.id); // cascades to questions/attempts/answers
+  res.json({ ok: true });
+});
+
+// ================= F3: question management =================
+router.post('/teacher/quizzes/:id/questions', teacher, ownQuiz, notLockedByAttempts, (req, res) => {
+  const err = validateQuestion(req.body || {});
+  if (err) return res.status(400).json({ error: err });
+  const { text, options, correct_option } = req.body;
+  const id = db.prepare(`INSERT INTO questions (quiz_id,text,option1,option2,option3,option4,correct_option)
+                         VALUES (?,?,?,?,?,?,?)`)
+    .run(req.quiz.id, text.trim(), ...options.map(o => String(o).trim()), Number(correct_option)).lastInsertRowid;
+  res.status(201).json({ id });
+});
+
+router.put('/teacher/questions/:qid', teacher, ownQuestion, notLockedByAttempts, (req, res) => {
+  const err = validateQuestion(req.body || {});
+  if (err) return res.status(400).json({ error: err });
+  const { text, options, correct_option } = req.body;
+  db.prepare(`UPDATE questions SET text=?,option1=?,option2=?,option3=?,option4=?,correct_option=? WHERE id=?`)
+    .run(text.trim(), ...options.map(o => String(o).trim()), Number(correct_option), req.question.id);
+  res.json({ ok: true });
+});
+
+router.delete('/teacher/questions/:qid', teacher, ownQuestion, notLockedByAttempts, (req, res) => {
+  // a published quiz must keep at least 3 questions
+  if (req.quiz.published && questionCount(req.quiz.id) <= 3)
+    return res.status(409).json({ error: 'A published quiz must keep at least 3 questions. Unpublish it first.' });
+  db.prepare('DELETE FROM questions WHERE id=?').run(req.question.id);
+  res.json({ ok: true });
+});
+
+// ================= F4: publish / unpublish =================
+router.post('/teacher/quizzes/:id/publish', teacher, ownQuiz, (req, res) => {
+  const n = questionCount(req.quiz.id);
+  if (n < 3) return res.status(400).json({ error: `A quiz needs at least 3 questions to be published (it has ${n})` });
+  db.prepare('UPDATE quizzes SET published=1 WHERE id=?').run(req.quiz.id);
+  res.json({ ok: true, published: true });
+});
+
+router.post('/teacher/quizzes/:id/unpublish', teacher, ownQuiz, (req, res) => {
+  db.prepare('UPDATE quizzes SET published=0 WHERE id=?').run(req.quiz.id);
+  res.json({ ok: true, published: false });
+});
+
+// F4: students see published quizzes only
+router.get('/student/quizzes', student, (req, res) => {
+  res.json(db.prepare(`SELECT z.id, z.title, z.time_limit_minutes,
+                              (SELECT COUNT(*) FROM questions WHERE quiz_id=z.id) AS question_count,
+                              a.id AS attempt_id, a.submitted_at, a.score
+                       FROM quizzes z LEFT JOIN attempts a ON a.quiz_id=z.id AND a.user_id=?
+                       WHERE z.published=1 ORDER BY z.id DESC`).all(req.user.id));
+});
+
+module.exports = router;
